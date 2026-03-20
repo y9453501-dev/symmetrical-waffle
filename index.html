@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Gorilla Fix</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; touch-action: none; }
+        
+        /* Siyah Yükleme Ekranı */
+        #black-screen {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: black; z-index: 9999; display: flex; align-items: center; justify-content: center;
+            color: white; font-family: sans-serif; transition: opacity 0.5s;
+        }
+
+        #jump-btn {
+            position: absolute; bottom: 50px; right: 40px;
+            width: 100px; height: 100px; background: rgba(255, 255, 255, 0.1);
+            border: 4px solid white; border-radius: 50%;
+            color: white; font-weight: bold; display: flex; align-items: center; justify-content: center;
+            z-index: 20; user-select: none;
+        }
+        #joystick-zone { position: absolute; bottom: 50px; left: 40px; width: 120px; height: 120px; z-index: 20; }
+    </style>
+</head>
+<body>
+
+<div id="black-screen">LOADING...</div>
+<div id="joystick-zone"></div>
+<div id="jump-btn">HIT</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/nipplejs/0.10.1/nipplejs.min.js"></script>
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    const loaderManager = new THREE.LoadingManager();
+    loaderManager.onLoad = () => {
+        const screen = document.getElementById('black-screen');
+        screen.style.opacity = '0';
+        setTimeout(() => screen.remove(), 500);
+        gameStarted = true;
+    };
+
+    scene.add(new THREE.AmbientLight(0xffffff, 1));
+    const sun = new THREE.DirectionalLight(0xffffff, 1);
+    sun.position.set(10, 50, 10);
+    scene.add(sun);
+
+    let gorilla = null, mapObjects = [], gameStarted = false;
+    let velocity = new THREE.Vector3(), isGrounded = false, turnValue = 0;
+    const gravity = -0.015, raycaster = new THREE.Raycaster();
+
+    const loader = new GLTFLoader(loaderManager);
+
+    // --- HARİTA YÜKLEME VE TÜM OBJELERE DOKUNULABİLİRLİK EKLEME ---
+    loader.load('map.glb', (gltf) => {
+        const map = gltf.scene;
+        map.traverse(n => {
+            if(n.isMesh) {
+                mapObjects.push(n); // Tüm taşları, dalları, yerleri listeye ekle
+                n.receiveShadow = true;
+                // Şeffaf nesneleri bile dokunulabilir yapıyoruz
+                if(n.material) n.material.transparent = false; 
+            }
+        });
+        scene.add(map);
+    });
+
+    // --- GORİL YÜKLEME VE BOYUT ---
+    loader.load('goril.glb', (gltf) => {
+        gorilla = gltf.scene;
+        gorilla.scale.set(3, 3, 3); // Daha da büyüttüm
+        gorilla.position.set(0, 5, 0);
+        scene.add(gorilla);
+    });
+
+    nipplejs.create({
+        zone: document.getElementById('joystick-zone'),
+        mode: 'static', position: { left: '80px', bottom: '80px' }, color: 'white'
+    }).on('move', (e, d) => { turnValue = d.vector.x; }).on('end', () => { turnValue = 0; });
+
+    document.getElementById('jump-btn').addEventListener('touchstart', (e) => {
+        e.preventDefault();
+        if (gorilla && isGrounded) {
+            velocity.y = 0.45;
+            const angle = gorilla.rotation.y;
+            velocity.x = Math.sin(angle) * 0.7;
+            velocity.z = Math.cos(angle) * 0.7;
+            isGrounded = false;
+        }
+    });
+
+    function update() {
+        if (!gorilla || !gameStarted) return;
+
+        gorilla.rotation.y -= turnValue * 0.07;
+        velocity.y += gravity;
+        
+        const nextPos = gorilla.position.clone().add(velocity);
+
+        // --- GELİŞMİŞ ÇARPIŞMA (COLLISION) ---
+        // Aşağıya ışın at
+        raycaster.set(new THREE.Vector3(nextPos.x, nextPos.y + 2, nextPos.z), new THREE.Vector3(0, -1, 0));
+        const hits = raycaster.intersectObjects(mapObjects, true);
+
+        if (hits.length > 0) {
+            const hitY = hits[0].point.y;
+            // Eğer ayaklarımız zemine değerse
+            if (nextPos.y <= hitY) {
+                gorilla.position.y = hitY;
+                velocity.y = 0;
+                velocity.x *= 0.8;
+                velocity.z *= 0.8;
+                isGrounded = true;
+            } else {
+                gorilla.position.copy(nextPos);
+                isGrounded = false;
+            }
+        } else {
+            // Harita dışına çıkmayı engellemek için geri ışın (Yere düşerse spawn noktasına at)
+            if (nextPos.y < -30) {
+                gorilla.position.set(0, 10, 0);
+                velocity.set(0,0,0);
+            }
+            gorilla.position.copy(nextPos);
+            isGrounded = false;
+        }
+
+        // --- KAMERA AYARI (KOLLAR GÖZÜKECEK ŞEKİLDE) ---
+        // Kamerayı biraz daha geri (7 birim) ve yukarı çektik ki kollar kadraja girsin
+        const camPos = new THREE.Vector3(0, 5, -7.5).applyMatrix4(gorilla.matrixWorld);
+        camera.position.lerp(camPos, 0.1);
+        camera.lookAt(gorilla.position.x, gorilla.position.y + 2, gorilla.position.z);
+    }
+
+    function animate() {
+        requestAnimationFrame(animate);
+        update();
+        renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+</script>
+</body>
+</html>
